@@ -200,7 +200,7 @@ fn failure(error: Error) -> Failure {
         Error::Command(value) => return (S::Command, value.to_string()),
         Error::Io(_) => S::Io,
         Error::Platform(_) => S::Platform,
-        Error::ModuleNotFound(_) => S::ModuleNotFound,
+        Error::ModuleNotFound(_) | Error::NotLoaded { .. } => S::ModuleNotFound,
         Error::CommandNotFound { .. } => S::CommandNotFound,
         Error::Load { .. } => S::Load,
         Error::InvalidArgs { .. } => S::InvalidArgs,

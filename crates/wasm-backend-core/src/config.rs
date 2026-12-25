@@ -65,7 +65,8 @@ pub struct Config {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModuleConfig {
-    /// Path of the `.wasm` file. Relative paths are resolved against the
+    /// Path of the `.wasm` file. May start with `$APPDATA` and the like;
+    /// other relative paths are resolved against the
     /// app's resource directory ([`BaseDir::Resource`](crate::BaseDir)) in
     /// release builds and against the current directory (`src-tauri` under
     /// `tauri dev`) in debug builds.
@@ -97,7 +98,8 @@ pub struct ModuleConfig {
     #[serde(default)]
     pub sha256: Option<String>,
     /// Module bytes, when the module is embedded in the binary instead of
-    /// being loaded from disk (see [`ModuleConfig::from_bytes`]).
+    /// being loaded from disk (see [`ModuleConfig::from_bytes`]). `path` and
+    /// `dev_path` are ignored then.
     #[serde(skip)]
     pub bytes: Option<Arc<[u8]>>,
 }
@@ -173,12 +175,16 @@ impl ModuleConfig {
 /// Third-party plugins: every `*.wasm` file in `dir` is loaded as a module
 /// named after the file stem.
 ///
+/// Unless told otherwise they get no capabilities, can't be invoked by the
+/// frontend, and run under [`Limits::EXTERNAL`].
+///
 /// ```
 /// use wasm_backend_core::{Capabilities, ExternalConfig, ExternalPluginConfig};
 ///
 /// let external = ExternalConfig::new("$APPDATA/plugins")
-///     // What every plugin gets...
-///     .capabilities(Capabilities::default().allow_emit("plugin://*"))
+///     // What every plugin gets
+///     // (`$MODULE` is its name, so plugins can't speak for each other)...
+///     .capabilities(Capabilities::default().allow_emit("plugin://$MODULE/*"))
 ///     // ...and what one of them gets instead.
 ///     .plugin(
 ///         "weather",

@@ -10,10 +10,22 @@ pub enum Error {
     /// `tauri::Error` when resolving a directory).
     #[error(transparent)]
     Platform(Box<dyn std::error::Error + Send + Sync>),
-    #[error("WASM module `{0}` is not loaded")]
+    /// No module has this name: it was never configured, loaded or found in
+    /// the plugins directory.
+    #[error("there is no WASM module named `{0}`")]
     ModuleNotFound(String),
-    #[error("WASM module `{module}` has no command `{command}`")]
-    CommandNotFound { module: String, command: String },
+    /// The module is known, but failed to load or was refused.
+    /// [`Backend::inactive`](crate::Backend::inactive) lists these, and
+    /// [`Backend::enable`](crate::Backend::enable) tries again.
+    #[error("WASM module `{module}` is not loaded ({message})")]
+    NotLoaded { module: String, message: String },
+    #[error("WASM module `{module}` has no command `{command}` ({})", available(.commands))]
+    CommandNotFound {
+        module: String,
+        command: String,
+        /// The commands it does have.
+        commands: Vec<String>,
+    },
     #[error("WASM module `{module}` failed to load: {message}")]
     Load { module: String, message: String },
     #[error("invalid arguments for `{command}`: {message}")]
@@ -23,8 +35,10 @@ pub enum Error {
     /// itself, so the frontend receives exactly what the module returned.
     #[error("{}", display_value(.0))]
     Command(serde_json::Value),
-    /// The module trapped, ran out of fuel/time/memory, or returned malformed
-    /// output.
+    /// The call didn't return: the module trapped (a panic, an uncaught
+    /// exception, a timeout, running out of memory), or was reloaded,
+    /// disabled or unloaded while it hung. If the module said why (a panic
+    /// message, a JavaScript error), the message has it.
     #[error("WASM runtime error: {0}")]
     Runtime(String),
     /// The module trapped more often than its `maxRestarts` capability
@@ -54,6 +68,14 @@ impl Error {
     /// Wrap an error coming from the platform integration.
     pub fn platform(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         Self::Platform(error.into())
+    }
+}
+
+fn available(commands: &[String]) -> String {
+    if commands.is_empty() {
+        "it exports none".to_string()
+    } else {
+        format!("it has: {}", commands.join(", "))
     }
 }
 

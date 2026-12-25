@@ -87,6 +87,17 @@ fn javascript_component() {
         json!(5)
     );
 
+    // An uncaught exception says what was thrown, not just that wasm trapped.
+    match b.invoke("greeter", "fail", json!({ "message": "out of tea" })) {
+        Err(Error::Runtime(m)) => assert!(m.contains("out of tea"), "{m}"),
+        other => panic!("expected a trap, got {other:?}"),
+    }
+    assert_eq!(
+        b.invoke("greeter", "increment", json!({ "by": 5 }))
+            .unwrap(),
+        json!(5)
+    );
+
     // Subscribed events reach the module's `on-event` export.
     let (tx, rx) = mpsc::channel();
     platform

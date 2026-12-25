@@ -37,6 +37,32 @@ pub(crate) trait Host: Send + Sync {
     fn state_keys(&self, module: &str) -> std::result::Result<Vec<String>, String>;
 }
 
+/// Put the message of a Rust panic first and where it happened after it, so
+/// that it reads as an error. (JavaScript runtimes written in Rust report an
+/// uncaught exception this way as well.) Other text is returned as it is.
+fn tidy_panic(text: &str) -> String {
+    let mut place = None;
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("note: run with `RUST_BACKTRACE") {
+            continue;
+        }
+        match line.split_once("panicked at ") {
+            Some((thread, at)) if place.is_none() && thread.starts_with("thread '") => {
+                place = Some(at.trim_end_matches(':'));
+            }
+            _ => lines.push(line),
+        }
+    }
+    let message = lines.join("\n");
+    match place {
+        Some(place) if !message.trim().is_empty() => {
+            format!("{} (panicked at {place})", message.trim())
+        }
+        _ => text.to_string(),
+    }
+}
+
 /// State writes of the call in progress, by key; `None` removes the key.
 pub(crate) type StateChanges = BTreeMap<String, Option<String>>;
 
@@ -49,9 +75,63 @@ pub(crate) struct ModuleHost {
     /// What the running call wrote to the module's state. The registry
     /// stores it when the call returns and drops it if the call traps.
     pub pending: Mutex<StateChanges>,
+    /// The end of what the running call wrote to stderr or logged as an
+    /// error: if it traps, the reason is usually in there.
+    last_words: Mutex<String>,
 }
 
+/// How much of a module's last words is kept.
+const LAST_WORDS_MAX: usize = 2048;
+
 impl ModuleHost {
+    pub fn new(module: String, capabilities: Capabilities, host: Arc<dyn Host>) -> Self {
+        Self {
+            module,
+            capabilities,
+            host,
+            pending: Mutex::default(),
+            last_words: Mutex::default(),
+        }
+    }
+
+    /// Remember `line` in case the running call traps.
+    pub fn note(&self, line: &str) {
+        let mut words = self.last_words.lock().unwrap_or_else(|e| e.into_inner());
+        if !words.is_empty() {
+            words.push('\n');
+        }
+        words.push_str(line);
+        if words.len() > LAST_WORDS_MAX {
+            let mut cut = words.len() - LAST_WORDS_MAX;
+            while !words.is_char_boundary(cut) {
+                cut += 1;
+            }
+            words.drain(..cut);
+        }
+    }
+
+    /// What was noted since the last call to this, emptied.
+    pub fn take_last_words(&self) -> String {
+        std::mem::take(&mut self.last_words.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Describe a trap: what the module said before it, if anything, else
+    /// what the engine calls it and what to do instead.
+    pub fn trap_message(&self, engine: &str, advice: &str) -> String {
+        let words = self.take_last_words();
+        match words.trim() {
+            "" => format!("{engine} (the module panicked or threw without saying why; {advice})"),
+            words => tidy_panic(words),
+        }
+    }
+
+    pub fn timeout_message(&self) -> String {
+        match self.capabilities.timeout_ms {
+            Some(ms) => format!("call timed out after {ms} ms (its `timeoutMs`)"),
+            None => "call timed out".to_string(),
+        }
+    }
+
     fn pending(&self) -> std::sync::MutexGuard<'_, StateChanges> {
         self.pending.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -124,10 +204,25 @@ impl ModuleHost {
     }
 
     pub fn log(&self, level: log::Level, message: &str) {
-        log::log!(target: "wasm_backend", level, "[{}] {}", self.module, message);
+        if level == log::Level::Error {
+            self.note(message);
+        }
+        crate::logging::write(
+            level,
+            "wasm_backend",
+            format_args!("[{}] {message}", self.module),
+        );
     }
 
     pub fn emit(&self, event: &str, payload: &str) -> std::result::Result<(), String> {
+        if crate::capabilities::is_reserved_event(event) {
+            return Err(format!(
+                "modules can't emit `{event}`: events starting with {} belong to the app's runtime",
+                crate::RESERVED_EVENTS
+                    .map(|p| format!("`{p}`"))
+                    .join(" or ")
+            ));
+        }
         if !self.capabilities.can_emit(event) {
             return Err(format!(
                 "module `{}` is not allowed to emit event `{event}` (add it to `capabilities.events.emit`)",
@@ -199,8 +294,17 @@ fn parse_json_arg(s: &str) -> std::result::Result<Value, String> {
     }
 }
 
+/// Ends the running call of an instance from another thread.
+pub(crate) trait Interrupt: Send + Sync {
+    /// End the running call, and any later one, as soon as it executes WASM:
+    /// it fails with `reason`. For instances that are being thrown away.
+    fn interrupt(&self, reason: &'static str);
+}
+
 /// A loaded, instantiated module.
 pub(crate) trait ModuleInstance: Send {
+    /// A handle to interrupt calls into this instance.
+    fn interrupter(&self) -> Arc<dyn Interrupt>;
     /// Call a command with JSON arguments (an object keyed by parameter name
     /// for components, any JSON for Extism).
     fn call(&mut self, command: &str, args: Value) -> Result<Value>;
@@ -258,6 +362,90 @@ pub struct ParamInfo {
 /// A JavaScript string literal (JSON strings are valid JS).
 pub(crate) fn js_string(s: &str) -> String {
     serde_json::Value::String(s.to_string()).to_string()
+}
+
+/// Whether `s` can be written as is in the places TypeScript wants a plain
+/// name.
+fn is_js_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '$'))
+        && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+}
+
+/// `s` as a key of an object literal, quoted if it needs to be.
+pub(crate) fn js_key(s: &str) -> String {
+    if is_js_name(s) {
+        s.to_string()
+    } else {
+        js_string(s)
+    }
+}
+
+/// `s` as the name of a variable or parameter. A module called `2fa` or a
+/// parameter called `default` must not make the bindings invalid.
+pub(crate) fn js_variable(s: &str) -> String {
+    const RESERVED: &[&str] = &[
+        "arguments",
+        "await",
+        "break",
+        "case",
+        "catch",
+        "class",
+        "const",
+        "continue",
+        "debugger",
+        "default",
+        "delete",
+        "do",
+        "else",
+        "enum",
+        "eval",
+        "export",
+        "extends",
+        "false",
+        "finally",
+        "for",
+        "function",
+        "if",
+        "implements",
+        "import",
+        "in",
+        "instanceof",
+        "interface",
+        "let",
+        "new",
+        "null",
+        "package",
+        "private",
+        "protected",
+        "public",
+        "return",
+        "static",
+        "super",
+        "switch",
+        "this",
+        "throw",
+        "true",
+        "try",
+        "typeof",
+        "var",
+        "void",
+        "while",
+        "with",
+        "yield",
+    ];
+    let mut name: String = s
+        .chars()
+        .map(|c| if is_js_name(&format!("_{c}")) { c } else { '_' })
+        .collect();
+    if RESERVED.contains(&name.as_str()) {
+        name.push('_');
+    } else if !is_js_name(&name) {
+        name.insert(0, '_');
+    }
+    name
 }
 
 /// Detect the engine to use for a binary: components, and core modules
@@ -368,6 +556,29 @@ mod tests {
             detect(b"\0asm\x01\x00\x00\x00", EngineKind::Component),
             EngineKind::Component
         );
+    }
+
+    #[test]
+    fn panics_start_with_their_message() {
+        assert_eq!(
+            tidy_panic(
+                "thread '<unnamed>' (1) panicked at src/lib.rs:4:9:\nout of tea\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
+            ),
+            "out of tea (panicked at src/lib.rs:4:9)"
+        );
+        assert_eq!(tidy_panic("Error: out of tea"), "Error: out of tea");
+        assert_eq!(tidy_panic(""), "");
+    }
+
+    #[test]
+    fn names_that_are_not_valid_javascript_are_made_so() {
+        assert_eq!(js_variable("greeter"), "greeter");
+        assert_eq!(js_variable("default"), "default_");
+        assert_eq!(js_variable("2fa"), "_2fa");
+        assert_eq!(js_variable("a+b"), "a_b");
+        assert_eq!(js_variable(""), "_");
+        assert_eq!(js_key("delete"), "delete");
+        assert_eq!(js_key("a+b"), "\"a+b\"");
     }
 
     #[test]

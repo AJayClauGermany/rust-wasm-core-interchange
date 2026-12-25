@@ -129,7 +129,7 @@ fn refused_and_failed_modules_are_listed_with_the_reason() {
     assert_eq!(plugin.capabilities, caps);
     assert!(matches!(
         b.invoke("plugin", "count", Value::Null),
-        Err(Error::ModuleNotFound(_))
+        Err(Error::NotLoaded { .. })
     ));
 
     // Still refused: it stays listed. Approved: `enable` loads it.

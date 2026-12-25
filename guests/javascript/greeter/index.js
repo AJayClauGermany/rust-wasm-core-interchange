@@ -6,6 +6,8 @@ import { appVersion } from 'example:greeter/app';
 let count = 0;
 
 export function greet(name) {
+  // Both end up in the app's log.
+  console.log('greeting', { name });
   log('info', `greeting ${name}`);
   emit('greeter://greeted', JSON.stringify({ name }));
   return `Hello, ${name}! You've been greeted from JavaScript running in WASM!`;
@@ -21,6 +23,12 @@ export function describe(person) {
 export function increment(by) {
   count += by;
   return count;
+}
+
+// Without a `result` to put it in, a `throw` ends the call and resets the
+// module's memory. The app still learns what was thrown.
+export function fail(message) {
+  throw new Error(message);
 }
 
 export const events = {

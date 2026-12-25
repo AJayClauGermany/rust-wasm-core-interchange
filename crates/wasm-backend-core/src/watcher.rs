@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use crate::{platform::Platform, registry::Backend};
+use crate::{logging::report, platform::Platform, registry::Backend};
 use notify::{RecursiveMode, Watcher as _};
 
 /// Changes within this window are handled together.
@@ -81,14 +81,14 @@ pub(crate) fn sync<P: Platform>(backend: &Backend<P>) {
         }) {
             Ok(w) => w,
             Err(e) => {
-                log::error!("failed to start the WASM module watcher: {e}");
+                report!(Error, "failed to start the WASM module watcher: {e}");
                 return;
             }
         };
     for dir in &dirs {
         match watcher.watch(dir, RecursiveMode::NonRecursive) {
             Ok(()) => log::debug!("watching {} for WASM module changes", dir.display()),
-            Err(e) => log::warn!("can't watch {}: {e}", dir.display()),
+            Err(e) => report!(Warn, "can't watch {}: {e}", dir.display()),
         }
     }
 
