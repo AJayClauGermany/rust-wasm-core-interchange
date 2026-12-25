@@ -171,7 +171,7 @@ fn typed_host_imports_are_checked_at_load() {
         "{err}"
     );
     assert!(err.contains("`test:typed/app#fail-hard`"), "{err}");
-    assert!(matches!(b.module("typed"), Err(Error::ModuleNotFound(_))));
+    assert!(matches!(b.module("typed"), Err(Error::NotLoaded { .. })));
 }
 
 #[test]

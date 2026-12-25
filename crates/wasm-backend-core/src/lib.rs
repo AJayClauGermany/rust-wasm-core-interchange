@@ -26,61 +26,35 @@
 //! module built for the Tauri plugin runs unchanged elsewhere.
 //!
 //! ```no_run
-//! use std::path::PathBuf;
+//! use serde_json::json;
+//! use wasm_backend_core::{Backend, Capabilities, LocalPlatform, ModuleConfig};
 //!
-//! use serde_json::{Value, json};
-//! use wasm_backend_core::{
-//!     Backend, BaseDir, Capabilities, EventBus, EventHandler, ModuleConfig, Platform, Result,
-//! };
-//!
-//! /// A platform for an app without an event system of its own.
-//! struct MyPlatform {
-//!     events: EventBus,
-//! }
-//!
-//! impl Platform for MyPlatform {
-//!     type ListenerId = u64;
-//!
-//!     fn emit(&self, event: &str, payload: Value) -> std::result::Result<(), String> {
-//!         // Forward to your UI here (e.g. a channel read by a GPUI entity).
-//!         self.events.emit(event, &payload);
-//!         Ok(())
-//!     }
-//!
-//!     fn listen(&self, event: &str, handler: EventHandler) -> u64 {
-//!         self.events.listen(event, handler)
-//!     }
-//!
-//!     fn unlisten(&self, id: u64) {
-//!         self.events.unlisten(id)
-//!     }
-//!
-//!     fn base_dir(&self, base: BaseDir) -> Result<PathBuf> {
-//!         Ok(match base {
-//!             BaseDir::Temp => std::env::temp_dir(),
-//!             _ => PathBuf::from("./data"),
-//!         })
-//!     }
-//! }
-//!
-//! let backend = Backend::builder(MyPlatform { events: EventBus::new() })
-//!     .host_command("now", |_call, _args: ()| {
-//!         Ok::<_, String>(
-//!             std::time::SystemTime::now()
-//!                 .duration_since(std::time::UNIX_EPOCH)
-//!                 .unwrap()
-//!                 .as_millis() as u64,
-//!         )
-//!     })
+//! // `$APPDATA` is ./data, and events stay in this process.
+//! let platform = LocalPlatform::new("./data")
+//!     .on("greeter://greeted", |payload| println!("greeted: {payload}"));
+//! let backend = Backend::builder(platform)
+//!     // A function modules may call, if their capabilities allow it.
+//!     .host_command("app_version", |_call, _args: ()| Ok::<_, String>("1.0.0"))
 //!     .build()?;
-//! backend.load_all([(
-//!     "greeter".to_string(),
-//!     ModuleConfig::from_path("wasm/greeter.wasm")
-//!         .capabilities(Capabilities::default().allow_host_command("now")),
-//! )]);
-//! let greeting = backend.invoke("greeter", "greet", json!({ "name": "GPUI" }))?;
+//! backend.load(
+//!     "greeter",
+//!     ModuleConfig::from_path("wasm/greeter.wasm").capabilities(
+//!         Capabilities::default()
+//!             .allow_host_command("app_version")
+//!             .allow_emit("greeter://*"),
+//!     ),
+//! )?;
+//! let greeting = backend.invoke("greeter", "greet", json!({ "name": "Ada" }))?;
 //! # Ok::<(), wasm_backend_core::Error>(())
 //! ```
+//!
+//! With hot reload (on in debug builds), rebuilding `greeter.wasm` swaps the
+//! new version in while the program runs.
+//!
+//! [`LocalPlatform`] is for programs without a framework. One that has its
+//! own events, directories or thread pool implements [`Platform`] on top of
+//! them, as the Tauri plugin does; `LocalPlatform`'s source is a starting
+//! point.
 
 // Without any engine, modules can't be instantiated and the host plumbing is unused.
 #![cfg_attr(not(any(feature = "component", feature = "extism")), allow(dead_code))]
@@ -89,6 +63,7 @@ mod capabilities;
 mod config;
 mod engine;
 mod error;
+mod logging;
 pub mod naming;
 mod platform;
 mod registry;
@@ -98,13 +73,13 @@ mod task;
 mod watcher;
 
 pub use capabilities::{
-    Capabilities, EventCapabilities, Limits, Preopen, WasiCapabilities, name_matches,
-    wildcard_match,
+    Capabilities, EventCapabilities, Limits, Preopen, RESERVED_EVENTS, WasiCapabilities,
+    name_denied, name_matches, wildcard_match,
 };
 pub use config::{Config, EngineKind, ExternalConfig, ExternalPluginConfig, ModuleConfig};
 pub use engine::{CommandInfo, ParamInfo};
 pub use error::{Error, Result};
-pub use platform::{BaseDir, EventBus, EventHandler, Platform, resolve_dir};
+pub use platform::{BaseDir, EventBus, EventHandler, LocalPlatform, Platform, resolve_dir};
 pub use registry::{
     Backend, BackendBuilder, EVENT_MODULE_ERROR, EVENT_MODULE_LOADED, EVENT_MODULE_RELOADED,
     EVENT_MODULE_TRAPPED, EVENT_MODULE_UNLOADED, HostCall, HostCommandFn, InactiveModule,

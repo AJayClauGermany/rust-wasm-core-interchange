@@ -25,23 +25,48 @@
 //! exported `on_event` (or `onEvent`) function with `{ "event", "payload" }`
 //! as input.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use extism::{CurrentPlugin, Function, Manifest, PTR, PluginBuilder, UserData, Val, Wasm};
+use extism::{
+    CancelHandle, CompiledPlugin, CurrentPlugin, Function, Manifest, PTR, Plugin, PluginBuilder,
+    UserData, Val, Wasm,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{CommandInfo, ModuleHost, ModuleInstance};
+use super::{CommandInfo, Interrupt, ModuleHost, ModuleInstance};
 use crate::naming;
 use crate::{Error, Result};
 
 const EVENT_HANDLERS: &[&str] = &["on_event", "onEvent"];
 
 pub(crate) struct ExtismInstance {
-    plugin: extism::Plugin,
+    /// To start over from fresh memory after a trap.
+    compiled: CompiledPlugin,
+    plugin: Plugin,
+    interrupter: Arc<Interrupter>,
     host: Arc<ModuleHost>,
     exports: Vec<String>,
     traps: u64,
+}
+
+struct Interrupter {
+    /// Handle of the current plugin: replaced along with it after a trap.
+    handle: std::sync::Mutex<CancelHandle>,
+    reason: OnceLock<&'static str>,
+}
+
+impl Interrupter {
+    fn handle(&self) -> std::sync::MutexGuard<'_, CancelHandle> {
+        self.handle.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Interrupt for Interrupter {
+    fn interrupt(&self, reason: &'static str) {
+        let _ = self.reason.set(reason);
+        let _ = self.handle().cancel();
+    }
 }
 
 impl ExtismInstance {
@@ -70,14 +95,16 @@ impl ExtismInstance {
             manifest = manifest.with_timeout(std::time::Duration::from_millis(ms));
         }
 
-        let plugin = PluginBuilder::new(manifest)
+        let load_err = |e: extism::Error| Error::Load {
+            module: host.module.clone(),
+            message: format!("{e:#}"),
+        };
+        let compiled = PluginBuilder::new(manifest)
             .with_wasi(true)
             .with_functions(host_functions(&host))
-            .build()
-            .map_err(|e| Error::Load {
-                module: host.module.clone(),
-                message: format!("{e:#}"),
-            })?;
+            .compile()
+            .map_err(load_err)?;
+        let plugin = Plugin::new_from_compiled(&compiled).map_err(load_err)?;
 
         let exports = core_function_exports(bytes)
             .into_iter()
@@ -85,6 +112,11 @@ impl ExtismInstance {
             .collect();
 
         Ok(Self {
+            interrupter: Arc::new(Interrupter {
+                handle: std::sync::Mutex::new(plugin.cancel_handle()),
+                reason: OnceLock::new(),
+            }),
+            compiled,
             plugin,
             host,
             exports,
@@ -99,27 +131,39 @@ impl ExtismInstance {
     }
 
     fn call_raw(&mut self, function: &str, input: &str) -> Result<Vec<u8>> {
+        if let Some(reason) = self.interrupter.reason.get() {
+            return Err(Error::Runtime(reason.to_string()));
+        }
+        self.host.take_last_words();
         let e = match self.plugin.call::<&str, Vec<u8>>(function, input) {
             Ok(out) => return Ok(out),
             Err(e) => e,
         };
         let msg = e.to_string();
-        let trapped = e
-            .chain()
-            .any(|c| c.downcast_ref::<wasmtime::Trap>().is_some());
-        if trapped || msg == "timeout" || msg == "oom" {
-            self.traps += 1;
-            let msg = if msg == "timeout" {
-                "call timed out".to_string()
-            } else {
-                format!("{e:#}")
-            };
-            return Err(Error::Runtime(msg));
+        let trap = e.chain().find_map(|c| c.downcast_ref::<wasmtime::Trap>());
+        if trap.is_none() && msg != "timeout" && msg != "oom" {
+            // Plugin-set errors are usually strings; pass JSON through as is.
+            return Err(Error::Command(
+                serde_json::from_str(&msg).unwrap_or(Value::String(msg)),
+            ));
         }
-        // Plugin-set errors are usually strings; pass JSON through as is.
-        Err(Error::Command(
-            serde_json::from_str(&msg).unwrap_or(Value::String(msg)),
-        ))
+        log::debug!(target: "wasm_backend", "[{}] {e:?}", self.host.module);
+        let message = match (self.interrupter.reason.get(), trap, msg.as_str()) {
+            (Some(reason), ..) => reason.to_string(),
+            (None, Some(trap), _) => self.host.trap_message(
+                &trap.to_string(),
+                "return an error from the plugin function to handle it in the app",
+            ),
+            (None, None, "timeout") => self.host.timeout_message(),
+            (None, None, _) => "the module ran out of memory".to_string(),
+        };
+        self.traps += 1;
+        // Whatever the call left behind in memory is gone, as in the WIT
+        // engine.
+        self.plugin = Plugin::new_from_compiled(&self.compiled)
+            .map_err(|e| Error::Runtime(format!("{message}; it can't be restarted: {e:#}")))?;
+        *self.interrupter.handle() = self.plugin.cancel_handle();
+        Err(Error::Runtime(message))
     }
 }
 
@@ -130,6 +174,10 @@ fn is_internal_export(name: &str) -> bool {
 }
 
 impl ModuleInstance for ExtismInstance {
+    fn interrupter(&self) -> Arc<dyn Interrupt> {
+        self.interrupter.clone()
+    }
+
     fn traps(&self) -> u64 {
         self.traps
     }
@@ -145,6 +193,7 @@ impl ModuleInstance for ExtismInstance {
             .ok_or_else(|| Error::CommandNotFound {
                 module: self.host.module.clone(),
                 command: command.to_string(),
+                commands: self.exports.clone(),
             })?;
         let input = if args.is_null() {
             String::new()
@@ -192,7 +241,7 @@ impl ModuleInstance for ExtismInstance {
         for name in &self.exports {
             out.push_str(&format!(
                 "  {fname}: <T = unknown>(input?: unknown): Promise<T> =>\n    invokeModule<T>({module}, {name}, input),\n",
-                fname = naming::to_camel(name),
+                fname = super::js_key(&naming::to_camel(name)),
                 module = super::js_string(module),
                 name = super::js_string(name),
             ));
@@ -417,6 +466,30 @@ fn core_function_exports(bytes: &[u8]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Traps of Extism plugins are recognized by downcasting to *our*
+    /// `wasmtime::Trap`, which only works if both use the same wasmtime.
+    #[test]
+    fn shares_our_wasmtime() {
+        // (module (func (export "crash") unreachable))
+        let wasm: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // header
+            0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type section
+            0x03, 0x02, 0x01, 0x00, // function section
+            0x07, 0x09, 0x01, 0x05, b'c', b'r', b'a', b's', b'h', 0x00, 0x00, // exports
+            0x0a, 0x05, 0x01, 0x03, 0x00, 0x00, 0x0b, // code section
+        ];
+        let error = Plugin::new(Manifest::new([Wasm::data(wasm)]), [], false)
+            .unwrap()
+            .call::<&str, String>("crash", "")
+            .unwrap_err();
+        assert!(
+            error
+                .chain()
+                .any(|c| c.downcast_ref::<wasmtime::Trap>().is_some()),
+            "extism and wasm-backend-core use different wasmtime versions: update `wasmtime`, `wasmtime-wasi`, `wit-component` and `extism` in Cargo.toml together ({error:?})"
+        );
+    }
 
     #[test]
     fn parses_exports() {

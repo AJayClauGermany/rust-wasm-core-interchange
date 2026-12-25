@@ -37,42 +37,70 @@ Cargo features (all but `specta` are on by default): `component` (WIT engine,
 wasmtime), `extism` (Extism engine), `hot-reload` (file watching), `specta`
 (derive `specta::Type` on the public models).
 
-A host implements `Platform`: how events are delivered, where the standard
-directories (`$APPDATA`, `$RESOURCE`, …) are, and where blocking work runs.
-Apps without an event system can delegate to the bundled `EventBus`.
-
 ```rust
-use wasm_backend_core::{Backend, Capabilities, ModuleConfig};
+use wasm_backend_core::{Backend, Capabilities, LocalPlatform, ModuleConfig};
 
-let backend = Backend::builder(MyPlatform::new())
-    .host_command("now", |_call, _args: ()| Ok::<_, String>(42))
+// `$APPDATA` is ./data, and events stay in this process.
+let platform = LocalPlatform::new("./data")
+    .on("greeter://greeted", |payload| println!("greeted: {payload}"));
+let backend = Backend::builder(platform)
+    // A function modules may call, if their capabilities allow it.
+    .host_command("app_version", |_call, _args: ()| Ok::<_, String>("1.0.0"))
     .build()?;
 backend.load(
     "greeter",
     ModuleConfig::from_path("greeter.wasm")
-        .capabilities(Capabilities::default().allow_host_command("now")),
+        .capabilities(Capabilities::default().allow_host_command("app_version")),
 )?;
-let out = backend.invoke("greeter", "greet", serde_json::json!({ "name": "GPUI" }))?;
+let out = backend.invoke("greeter", "greet", serde_json::json!({ "name": "Ada" }))?;
 ```
 
-`Backend::invoke_async` runs the call through `Platform::spawn_blocking` and
-returns a plain future, so it works with any async runtime. See the crate docs
-for a complete `Platform` implementation, and
-[`tests/common`](crates/wasm-backend-core/tests/common/mod.rs) for a minimal
-one.
+To look at a module, or call it, without writing any of that:
+
+```sh
+cargo run --example run -- greeter.wasm                          # its commands and imports
+cargo run --example run -- greeter.wasm greet '{"name":"Ada"}'
+```
+
+How the parts relate:
+
+| You write                            | It is                                                                        |
+|--------------------------------------|------------------------------------------------------------------------------|
+| a **module**                         | a `.wasm` file; each function it exports is a **command** the app can invoke |
+| **capabilities**, per module         | what it may reach: nothing, until you list it                                |
+| **host commands**                    | functions of the app that modules may call                                   |
+| a `Platform` (or `LocalPlatform`)    | how the runtime reaches the app's events, directories and threads            |
+
+`LocalPlatform` is for programs without a framework. Implement `Platform`
+yourself to plug the runtime into one: how events are delivered, where the
+standard directories (`$APPDATA`, `$RESOURCE`, …) are, and where blocking work
+runs. `Backend::invoke_async` and `call_async` go through
+`Platform::spawn_blocking` and return plain futures, so they work with any
+async runtime.
+
+In debug builds, everything the runtime and the modules log goes to stderr
+until the app sets a logger for the `log` crate. After that (and in release
+builds) it only goes to the logger.
 
 ### Deciding what a module may do
 
-Capabilities are deny-by-default and set per module. Three things make them
+Capabilities are deny-by-default and set per module. A few things make them
 quick to write without giving up precision:
 
 - **Wildcards and deny entries.** In `hostCommands`, `events.emit` and
   `state`, `*` matches anything and an entry starting with `!` takes back
-  what the others grant: `["db_*", "!db_drop"]`. A `!` entry always wins.
+  what the others grant: `["db_*", "!db_drop"]`. A `!` entry always wins,
+  however the module spells the command (`dbDrop`, `db-drop`).
+- **`$MODULE`** stands for the module's name in `events` and preopens. Use it
+  in capabilities that several modules share, such as those of external
+  plugins, so that each gets a place of its own: `"plugin://$MODULE/*"`.
 - **Limits for everything.** `BackendBuilder::limits` (`limits` in `Config`)
   sets the memory, time-per-call and restart limits of every module that
   doesn't set its own, external plugins and modules loaded at runtime
-  included.
+  included. What nobody sets is unlimited for your own modules; external
+  plugins get 30 seconds a call and 256 MiB (`Limits::EXTERNAL`).
+- **Reserved events.** No pattern lets a module emit `wasm-backend://*` or
+  `tauri://*`, which listeners trust to come from the runtime.
 - **Builders for all of it.**
 
   ```rust
@@ -96,7 +124,7 @@ quick to write without giving up precision:
 
   ```rust
   ExternalConfig::new("$APPDATA/plugins")
-      .capabilities(Capabilities::default().allow_emit("plugin://*"))
+      .capabilities(Capabilities::default().allow_emit("plugin://$MODULE/*"))
       .plugin("weather", ExternalPluginConfig::default()
           .capabilities(Capabilities::default().allow_host("api.weather.example")))
       .deny("legacy-*")
@@ -124,10 +152,14 @@ third-party plugins:
   module imports: all it can reach outside its own memory.
 - **Restart limits.** A call that traps (a panic, a timeout, running out of
   memory) resets the module's memory and emits
-  `wasm-backend://module-trapped`. With `Capabilities::max_restarts(n)`, the
-  trap after the n-th restart stops the module: calls fail with
-  `Error::Stopped` until it is reloaded. `ModuleInfo::traps` and `stopped`
-  say where it stands.
+  `wasm-backend://module-trapped`. The error has the panic message or the
+  exception the module died of, if it printed or logged one. With
+  `Capabilities::max_restarts(n)`, the trap after the n-th restart stops the
+  module: calls fail with `Error::Stopped` until it is reloaded.
+  `ModuleInfo::traps` and `stopped` say where it stands.
+- **Ending stuck calls.** Reloading, disabling or unloading a module gives
+  the call running in it 2 seconds to end, then interrupts it. So an endless
+  loop never needs a restart of the app, even without a timeout.
 - **A state store per module.** A module's memory is reset when it is
   reloaded or traps. What it stores through the `tauri:backend/state`
   interface (`tauri_state_*` for Extism) is kept by the host instead, behind
@@ -227,10 +259,23 @@ are installed, and required with `WASM_CORE_REQUIRE_ALL_HOSTS=1`.
 
 ## Wasmtime compile times
 
-Wasmtime compiles WASM to native code when a module loads, which is slow in an
-unoptimized build (seconds for a JavaScript module). Hosts should optimize the
-compiler crates in dev builds; see the `[profile.dev.package.*]` sections of
-the Tauri plugin's example app.
+Wasmtime compiles WASM to native code when a module loads, which takes
+seconds for a JavaScript module if the compiler itself was built without
+optimizations. In the `Cargo.toml` of the app (in a workspace, the root one):
+
+```toml
+[profile.dev.package."*"]
+opt-level = 2
+```
+
+This optimizes every dependency, so the first build takes longer. The runtime
+prints this hint when it notices a slow load.
+
+## Updating wasmtime
+
+`wasmtime`, `wasmtime-wasi`, `wit-component` and `extism` have to be updated
+together: with two wasmtime versions in the build, traps of Extism plugins
+are not recognized. The test `shares_our_wasmtime` checks it.
 
 ## License
 

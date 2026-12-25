@@ -7,13 +7,37 @@
 //! The pattern lists (`hostCommands`, `events.emit`, `state`) grant with
 //! plain entries, where `*` matches anything, and take back with entries
 //! starting with `!`: `["db_*", "!db_drop"]` allows every `db_` command but
-//! `db_drop`. A `!` entry always wins, wherever it is in the list.
+//! `db_drop`. A `!` entry always wins, wherever it is in the list, and holds
+//! however a host command is spelled: `!db_*` also denies `dbDrop`.
+//!
+//! `$MODULE` in `events` and in a preopen's `host` stands for the module's
+//! own name. Use it in capabilities several modules share, so that each gets
+//! a place of its own: `"emit": ["plugin://$MODULE/*"]`.
+//!
+//! No pattern reaches the events of the runtime and the framework
+//! (`wasm-backend://*`, `tauri://*`): see [`RESERVED_EVENTS`].
 
 use std::{collections::BTreeMap, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// Capabilities granted to a module.
+/// Stands for the module's name in capabilities (see
+/// [`Capabilities::for_module`]).
+const MODULE_VARIABLE: &str = "$MODULE";
+
+/// Prefixes of the events no module may emit, whatever its `events.emit`
+/// says: listeners trust them to come from the runtime (`wasm-backend://`)
+/// or the framework (`tauri://close-requested` closes a window). Listening
+/// to them is fine.
+pub const RESERVED_EVENTS: [&str; 2] = ["wasm-backend://", "tauri://"];
+
+/// Whether `event` (or an `events.emit` pattern) is under a reserved prefix.
+pub(crate) fn is_reserved_event(event: &str) -> bool {
+    RESERVED_EVENTS.iter().any(|p| event.starts_with(p))
+}
+
+/// Capabilities granted to a module. The default grants nothing: the module
+/// can compute and log.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -34,7 +58,8 @@ pub struct Capabilities {
     #[serde(default)]
     pub wasi: WasiCapabilities,
     /// Hosts the module may reach with Extism's HTTP functions. Supports `*`
-    /// wildcards (e.g. `*.example.com`). Extism only.
+    /// wildcards (e.g. `*.example.com`). Extism only: WIT modules reach the
+    /// network through [`WasiCapabilities::network`] instead.
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
     /// Maximum linear memory, in MiB. When unset, the backend's
@@ -60,6 +85,9 @@ pub struct Capabilities {
 /// [`BackendBuilder::limits`](crate::BackendBuilder::limits) (`limits` in
 /// [`Config`](crate::Config)) and they also cover external plugins and
 /// modules loaded at runtime.
+///
+/// What is set nowhere is unlimited for the app's own modules. External
+/// plugins get [`Limits::EXTERNAL`] instead.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -77,6 +105,17 @@ pub struct Limits {
 }
 
 impl Limits {
+    /// What external plugins get for the limits set neither for them nor for
+    /// the backend: 30 seconds a call and 256 MiB of memory. Code the app's
+    /// developers didn't write shouldn't be able to hang the app or eat all
+    /// of its memory because nobody thought of a limit. Set your own to
+    /// raise them.
+    pub const EXTERNAL: Limits = Limits {
+        memory_limit_mb: Some(256),
+        timeout_ms: Some(30_000),
+        max_restarts: None,
+    };
+
     pub fn timeout_ms(mut self, ms: u64) -> Self {
         self.timeout_ms = Some(ms);
         self
@@ -113,7 +152,9 @@ pub struct EventCapabilities {
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WasiCapabilities {
-    /// Forward the module's stdout/stderr to the app's stdout/stderr.
+    /// Write the module's stdout/stderr directly to the app's (WIT only).
+    /// Without it, what a WIT module prints is not lost: it goes to the log,
+    /// line by line.
     #[serde(default)]
     pub stdio: bool,
     /// Environment variables visible to the module.
@@ -122,7 +163,8 @@ pub struct WasiCapabilities {
     /// Host directories made available to the module.
     #[serde(default)]
     pub preopens: Vec<Preopen>,
-    /// Allow outgoing/incoming TCP and UDP sockets and DNS lookups (WIT only).
+    /// Allow outgoing/incoming TCP and UDP sockets and DNS lookups, to any
+    /// address (WIT only: Extism modules use [`Capabilities::allowed_hosts`]).
     #[serde(default)]
     pub network: bool,
 }
@@ -135,8 +177,8 @@ pub struct Preopen {
     /// Host directory. May start with `$APPDATA`, `$APPLOCALDATA`,
     /// `$APPCACHE`, `$APPCONFIG`, `$RESOURCE` or `$TEMP` (resolved by the
     /// [`Platform`](crate::Platform)); other relative paths are resolved
-    /// against the app data directory. Writable
-    /// directories are created if missing.
+    /// against the app data directory. `$MODULE` stands for the module's
+    /// name. Writable directories are created if missing.
     pub host: PathBuf,
     /// Path the directory is visible under inside the module.
     pub guest: String,
@@ -190,6 +232,8 @@ impl Capabilities {
         self
     }
 
+    /// Deliver `event` (an exact name, no wildcards) to the module's event
+    /// handler.
     pub fn listen(mut self, event: impl Into<String>) -> Self {
         self.events.listen.push(event.into());
         self
@@ -265,18 +309,49 @@ impl Capabilities {
         self.max_restarts = self.max_restarts.or(limits.max_restarts);
     }
 
+    /// These capabilities with `$MODULE` replaced by `name`. Fails if they
+    /// use it and `name` could reach beyond what was meant: a plugin called
+    /// `*` or `..` must not get everyone's events or the parent directory.
+    pub(crate) fn for_module(&self, name: &str) -> Result<Self, String> {
+        let mut caps = self.clone();
+        let mut used = false;
+        let mut expand = |s: &mut String| {
+            if s.contains(MODULE_VARIABLE) {
+                used = true;
+                *s = s.replace(MODULE_VARIABLE, name);
+            }
+        };
+        caps.events.emit.iter_mut().for_each(&mut expand);
+        caps.events.listen.iter_mut().for_each(&mut expand);
+        for preopen in &mut caps.wasi.preopens {
+            if let Some(host) = preopen.host.to_str() {
+                let mut host = host.to_string();
+                expand(&mut host);
+                preopen.host = host.into();
+            }
+        }
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+        if used && (name.is_empty() || !name.chars().all(plain)) {
+            return Err(format!(
+                "its capabilities use `{MODULE_VARIABLE}`, which only works for names made of ASCII letters, digits, `-` and `_` (rename `{name}`)"
+            ));
+        }
+        Ok(caps)
+    }
+
     /// Host command names match across naming conventions, like module
     /// commands do (`app_version` allows `app-version` and `appVersion`).
     pub(crate) fn can_invoke(&self, command: &str) -> bool {
-        allows(&self.host_commands, command, name_matches)
+        allows(&self.host_commands, command, name_matches, name_denied)
     }
 
     pub(crate) fn can_store(&self, key: &str) -> bool {
-        any_match(&self.state, key)
+        allows(&self.state, key, wildcard_match, wildcard_match)
     }
 
     pub(crate) fn can_emit(&self, event: &str) -> bool {
-        any_match(&self.events.emit, event)
+        !is_reserved_event(event)
+            && allows(&self.events.emit, event, wildcard_match, wildcard_match)
     }
 }
 
@@ -285,13 +360,18 @@ fn deny(pattern: impl AsRef<str>) -> String {
     format!("!{}", pattern.as_ref())
 }
 
-/// Whether a pattern list grants `value`: an entry matches it and no `!`
-/// entry does.
-fn allows(patterns: &[String], value: &str, matches: fn(&str, &str) -> bool) -> bool {
+/// Whether a pattern list grants `value`: an entry `matches` it and no `!`
+/// entry `denies` it.
+fn allows(
+    patterns: &[String],
+    value: &str,
+    matches: fn(&str, &str) -> bool,
+    denies: fn(&str, &str) -> bool,
+) -> bool {
     let mut allowed = false;
     for pattern in patterns {
         match pattern.strip_prefix('!') {
-            Some(denied) if matches(denied, value) => return false,
+            Some(denied) if denies(denied, value) => return false,
             Some(_) => {}
             None => allowed |= matches(pattern, value),
         }
@@ -299,13 +379,24 @@ fn allows(patterns: &[String], value: &str, matches: fn(&str, &str) -> bool) -> 
     allowed
 }
 
-pub(crate) fn any_match(patterns: &[String], value: &str) -> bool {
-    allows(patterns, value, wildcard_match)
+/// Match a command name against a pattern that *denies*. Commands can be
+/// called in any naming convention, so unlike [`name_matches`] this compares
+/// patterns with `*` across them too: `db_*` denies `db-drop` and `dbDrop`.
+/// Use it for deny lists, or a caller gets around them by spelling a name
+/// differently.
+pub fn name_denied(pattern: &str, name: &str) -> bool {
+    wildcard_match(pattern, name)
+        || wildcard_match(
+            &crate::naming::to_kebab(pattern),
+            &crate::naming::to_kebab(name),
+        )
 }
 
-/// Match a command name against a pattern from a capability or scope.
-/// Patterns with `*` are matched literally; plain names match across
-/// `kebab-case`, `snake_case` and `camelCase` (`get_user` matches `getUser`).
+/// Match a command name against a pattern that *allows*, from a capability
+/// or scope (for one that denies, see [`name_denied`]). Patterns with `*`
+/// are matched literally, so they never grant more than they say; plain
+/// names match across `kebab-case`, `snake_case` and `camelCase`
+/// (`get_user` matches `getUser`).
 pub fn name_matches(pattern: &str, name: &str) -> bool {
     wildcard_match(pattern, name)
         || (!pattern.contains('*')
@@ -386,6 +477,53 @@ mod tests {
         assert!(!caps.can_store("secret.token"));
         // Denying alone grants nothing.
         assert!(!Capabilities::default().deny_emit("x").can_emit("y"));
+    }
+
+    #[test]
+    fn denied_commands_are_denied_in_every_spelling() {
+        let caps = Capabilities::default()
+            .allow_host_command("*")
+            .deny_host_command("db_*")
+            .deny_host_command("*Admin");
+        for name in ["db_drop", "db-drop", "dbDrop", "isAdmin", "is_admin"] {
+            assert!(!caps.can_invoke(name), "{name}");
+        }
+        assert!(caps.can_invoke("dbx"));
+        assert!(caps.can_invoke("app_version"));
+    }
+
+    #[test]
+    fn reserved_events_are_never_granted() {
+        let caps = Capabilities::default()
+            .allow_emit("*")
+            .allow_emit("tauri://focus");
+        assert!(caps.can_emit("app://x"));
+        assert!(caps.can_emit("tauri-ish://x"));
+        assert!(!caps.can_emit("tauri://focus"));
+        assert!(!caps.can_emit("wasm-backend://module-loaded"));
+    }
+
+    #[test]
+    fn the_module_variable_confines_a_module_to_its_name() {
+        let shared = Capabilities::default()
+            .allow_emit("plugin://$MODULE/*")
+            .listen("plugin://$MODULE/run")
+            .preopen(Preopen::new("$APPDATA/data/$MODULE", "/data"));
+        let caps = shared.for_module("weather").unwrap();
+        assert!(caps.can_emit("plugin://weather/rain"));
+        assert!(!caps.can_emit("plugin://notes/saved"));
+        assert_eq!(caps.events.listen, ["plugin://weather/run"]);
+        assert_eq!(
+            caps.wasi.preopens[0].host,
+            PathBuf::from("$APPDATA/data/weather")
+        );
+        // Names that would widen a pattern or leave the directory.
+        for name in ["*", "..", "a/b", "", "a b"] {
+            assert!(shared.for_module(name).is_err(), "{name}");
+        }
+        // Only a problem where it is used.
+        let plain = Capabilities::default().allow_emit("plugin://*");
+        assert_eq!(plain.for_module("a.b").unwrap(), plain);
     }
 
     #[test]

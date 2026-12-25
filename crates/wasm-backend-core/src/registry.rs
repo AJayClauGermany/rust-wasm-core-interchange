@@ -6,8 +6,11 @@ use std::{
     collections::BTreeMap,
     fmt::Display,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock, Weak},
-    time::SystemTime,
+    sync::{
+        Arc, Mutex, MutexGuard, RwLock, TryLockError, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -15,9 +18,10 @@ use serde_json::Value;
 
 use crate::{
     Error, Result,
-    capabilities::{Capabilities, Limits, Preopen, name_matches},
+    capabilities::{Capabilities, Limits, Preopen, is_reserved_event, name_matches},
     config::{EngineKind, ExternalConfig, ModuleConfig},
-    engine::{self, CommandInfo, ModuleHost, ModuleInstance, StateChanges},
+    engine::{self, CommandInfo, Interrupt, ModuleHost, ModuleInstance, StateChanges},
+    logging::report,
     platform::{BaseDir, Platform, resolve_dir},
     state::StateStore,
 };
@@ -91,6 +95,17 @@ where
         let out = f(call, args).map_err(|e| e.to_string())?;
         serde_json::to_value(out).map_err(|e| e.to_string())
     })
+}
+
+fn to_args(command: &str, args: impl Serialize) -> Result<Value> {
+    serde_json::to_value(args).map_err(|e| Error::InvalidArgs {
+        command: command.to_string(),
+        message: e.to_string(),
+    })
+}
+
+fn from_output<T: DeserializeOwned>(output: Value) -> Result<T> {
+    serde_json::from_value(output).map_err(|e| Error::Runtime(format!("unexpected output: {e}")))
 }
 
 /// "No arguments" arrives as `null` (`invoke('cmd', 'null')`) or `{}` (a
@@ -238,13 +253,73 @@ struct Meta {
     typescript: String,
 }
 
+/// How long a call may go on after its module was reloaded, disabled or
+/// unloaded before it is interrupted.
+const GRACE: Duration = Duration::from_secs(2);
+
+/// One version of a module: the instance and what is needed to get rid of
+/// it while a call is stuck in it.
+struct Slot {
+    instance: Mutex<Box<dyn ModuleInstance>>,
+    interrupter: Arc<dyn Interrupt>,
+    /// Another version (or none) has taken its place: calls that were
+    /// waiting for this one look the module up again.
+    retired: AtomicBool,
+}
+
+impl Slot {
+    fn new(instance: Box<dyn ModuleInstance>) -> Arc<Self> {
+        Arc::new(Self {
+            interrupter: instance.interrupter(),
+            instance: Mutex::new(instance),
+            retired: AtomicBool::new(false),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Box<dyn ModuleInstance>> {
+        self.instance.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait up to `patience` for the running call to end.
+    fn lock_within(&self, patience: Duration) -> Option<MutexGuard<'_, Box<dyn ModuleInstance>>> {
+        let started = Instant::now();
+        loop {
+            match self.instance.try_lock() {
+                Ok(guard) => return Some(guard),
+                Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+                Err(TryLockError::WouldBlock) if started.elapsed() >= patience => return None,
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+
+    fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
+    }
+
+    /// Mark a slot that was taken out of the registry, and end a call that
+    /// is stuck in it.
+    fn retire(self: Arc<Self>, reason: &'static str) {
+        self.retired.store(true, Ordering::SeqCst);
+        if self.lock_within(Duration::ZERO).is_none() {
+            // Off this thread: it may be the one running the call (a module
+            // disabling itself through a host command).
+            std::thread::spawn(move || {
+                if self.lock_within(GRACE).is_none() {
+                    self.interrupter.interrupt(reason);
+                }
+            });
+        }
+    }
+}
+
 pub(crate) struct Module<P: Platform> {
     name: String,
     config: ModuleConfig,
     path: Option<PathBuf>,
     external: bool,
     watched: bool,
-    instance: Mutex<Box<dyn ModuleInstance>>,
+    slot: RwLock<Arc<Slot>>,
     meta: RwLock<Meta>,
     listeners: Mutex<Vec<P::ListenerId>>,
 }
@@ -271,8 +346,22 @@ impl<P: Platform> Module<P> {
         self.meta.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn instance(&self) -> std::sync::MutexGuard<'_, Box<dyn ModuleInstance>> {
-        self.instance.lock().unwrap_or_else(|e| e.into_inner())
+    fn slot(&self) -> Arc<Slot> {
+        self.slot.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Put `instance` in the place of the current one, whose running call
+    /// gets [`GRACE`] to end by itself.
+    fn swap(&self, instance: Box<dyn ModuleInstance>) {
+        let new = Slot::new(instance);
+        let old = self.slot();
+        let idle = old.lock_within(GRACE);
+        *self.slot.write().unwrap_or_else(|e| e.into_inner()) = new;
+        old.retired.store(true, Ordering::SeqCst);
+        if idle.is_none() {
+            old.interrupter
+                .interrupt("the call was interrupted: its module was reloaded");
+        }
     }
 }
 
@@ -593,15 +682,15 @@ impl<P: Platform> BackendBuilder<P> {
     }
 
     /// Load third-party plugins from a directory.
-    pub fn external(mut self, config: Option<ExternalConfig>) -> Self {
-        self.external = config;
+    pub fn external(mut self, config: impl Into<Option<ExternalConfig>>) -> Self {
+        self.external = config.into();
         self
     }
 
     /// Write TypeScript bindings for every module to `<dir>/<module>.ts`
     /// whenever it is loaded or reloaded.
-    pub fn typescript_out_dir(mut self, dir: Option<PathBuf>) -> Self {
-        self.typescript_dir = dir;
+    pub fn typescript_out_dir(mut self, dir: impl Into<Option<PathBuf>>) -> Self {
+        self.typescript_dir = dir.into();
         self
     }
 
@@ -655,7 +744,8 @@ impl<P: Platform> BackendBuilder<P> {
         let mut seen = BTreeMap::new();
         for name in self.host_commands.keys() {
             if let Some(other) = seen.insert(crate::naming::to_kebab(name), name) {
-                log::warn!(
+                report!(
+                    Warn,
                     "host commands `{other}` and `{name}` only differ in naming convention; other spellings of them resolve to `{other}`"
                 );
             }
@@ -720,7 +810,7 @@ impl<P: Platform> Backend<P> {
         for (name, module) in modules {
             match self.load(&name, module) {
                 Ok(_) => {}
-                Err(Error::Disabled(_)) => log::info!("WASM module `{name}` is disabled"),
+                Err(Error::Disabled(_)) => report!(Info, "WASM module `{name}` is disabled"),
                 Err(e) => self.report_error(&name, &e),
             }
         }
@@ -736,19 +826,27 @@ impl<P: Platform> Backend<P> {
     /// This runs WASM on the calling thread; from async code, prefer
     /// [`Backend::invoke_async`].
     pub fn invoke(&self, module: &str, command: &str, args: Value) -> Result<Value> {
-        let m = self.get(module)?;
-        self.run(&m, |instance| instance.call(command, args))
+        self.run(module, |instance| instance.call(command, args))
     }
 
     /// Run one call into a module, unless it was stopped, and count the
     /// trap if it ends in one.
     fn run<T>(
         &self,
-        m: &Module<P>,
+        module: &str,
         call: impl FnOnce(&mut dyn ModuleInstance) -> Result<T>,
     ) -> Result<T> {
-        let _guard = CallGuard::enter(&m.name)?;
-        let mut instance = m.instance();
+        let mut m = self.get(module)?;
+        let _guard = CallGuard::enter(module)?;
+        let mut slot = m.slot();
+        let mut instance = slot.lock();
+        while slot.is_retired() {
+            // Reloaded or replaced while this call waited for its turn.
+            drop(instance);
+            m = self.get(module)?;
+            slot = m.slot();
+            instance = slot.lock();
+        }
         {
             let meta = m.meta();
             if meta.info.stopped {
@@ -770,7 +868,8 @@ impl<P: Platform> Backend<P> {
         // Counted before the next call can start, so the one after the last
         // allowed restart never runs.
         let trap = match &result {
-            Err(error) if trapped => {
+            // A call that outlived its version says nothing about the next.
+            Err(error) if trapped && !slot.is_retired() => {
                 let mut meta = m.meta.write().unwrap_or_else(|e| e.into_inner());
                 meta.info.traps = meta.info.traps.saturating_add(1);
                 meta.info.stopped = m
@@ -790,7 +889,8 @@ impl<P: Platform> Backend<P> {
         drop(instance);
         if let Some(trap) = trap {
             if trap.stopped {
-                log::error!(
+                report!(
+                    Error,
                     "WASM module `{}` was stopped after trapping {} times; reload it to start it again",
                     trap.module,
                     trap.traps
@@ -821,25 +921,31 @@ impl<P: Platform> Backend<P> {
     }
 
     /// Typed variant of [`Backend::invoke`].
-    pub fn call<A: Serialize, T: for<'de> Deserialize<'de>>(
+    pub fn call<A: Serialize, T: DeserializeOwned>(
         &self,
         module: &str,
         command: &str,
         args: A,
     ) -> Result<T> {
-        let args = serde_json::to_value(args).map_err(|e| Error::InvalidArgs {
-            command: command.to_string(),
-            message: e.to_string(),
-        })?;
-        let out = self.invoke(module, command, args)?;
-        serde_json::from_value(out).map_err(|e| Error::Runtime(format!("unexpected output: {e}")))
+        from_output(self.invoke(module, command, to_args(command, args)?)?)
+    }
+
+    /// [`Backend::call`] on a blocking thread, like
+    /// [`Backend::invoke_async`].
+    pub async fn call_async<A: Serialize, T: DeserializeOwned>(
+        &self,
+        module: &str,
+        command: &str,
+        args: A,
+    ) -> Result<T> {
+        let args = to_args(command, args)?;
+        from_output(self.invoke_async(module, command, args).await?)
     }
 
     /// Deliver an event directly to a module's event handler, regardless of
     /// its `events.listen` subscriptions.
     pub fn send_event(&self, module: &str, event: &str, payload: &Value) -> Result<()> {
-        let m = self.get(module)?;
-        self.run(&m, |instance| instance.on_event(event, payload))
+        self.run(module, |instance| instance.on_event(event, payload))
     }
 
     /// Store state writes, reporting a store that fails: the call that made
@@ -895,7 +1001,8 @@ impl<P: Platform> Backend<P> {
     }
 
     /// Switch a module off: it is unloaded and stays that way, an external
-    /// plugin too, until [`Backend::enable`] is called. Its state is kept.
+    /// plugin too, until [`Backend::enable`] is called. Its state store is
+    /// kept. A call that is still running after 2 seconds is interrupted.
     ///
     /// This lasts as long as the backend. To keep a module off between runs
     /// of the app, remember the user's choice and set `enabled: false` in
@@ -990,7 +1097,7 @@ impl<P: Platform> Backend<P> {
              import {{ invokeModule }} from {api}\n\n\
              export const {ident} = {{\n{body}}}\n\nexport default {ident}\n",
             api = js_single_quoted(api_module),
-            ident = crate::naming::to_camel(name),
+            ident = engine::js_variable(&crate::naming::to_camel(name)),
         ))
     }
 
@@ -1033,6 +1140,8 @@ impl<P: Platform> Backend<P> {
         {
             self.0.platform.unlisten(id);
         }
+        m.slot()
+            .retire("the call was interrupted: its module was unloaded or disabled");
         #[cfg(feature = "hot-reload")]
         crate::watcher::sync(self);
         let _ = self
@@ -1042,9 +1151,11 @@ impl<P: Platform> Backend<P> {
         Ok(())
     }
 
-    /// Reload a module from its file, even if the file is unchanged (which
-    /// resets the module's state, and starts a stopped module again). Blocks
-    /// while the module compiles.
+    /// Reload a module from its file, even if the file is unchanged: its
+    /// memory starts fresh, and a stopped module runs again. What it keeps
+    /// in its state store stays. Blocks while the module compiles; a call
+    /// running meanwhile gets 2 seconds to end after that, and is
+    /// interrupted if it doesn't.
     pub fn reload(&self, name: &str) -> Result<ModuleInfo> {
         let m = self.get(name)?;
         let result = self
@@ -1074,7 +1185,7 @@ impl<P: Platform> Backend<P> {
         }
         // Compile and instantiate outside the lock so calls keep being served
         // by the old instance meanwhile.
-        let started = SystemTime::now();
+        let started = Instant::now();
         let (instance, kind) = self.instantiate(
             &LoadRequest {
                 name: &m.name,
@@ -1096,11 +1207,11 @@ impl<P: Platform> Backend<P> {
         let commands = instance.commands();
         let imports = instance.imports();
         let requires = instance.requires();
-        let warnings = self.lint(&m.name, &m.config.capabilities, instance.as_ref());
+        let warnings = self.lint(&m.name, &m.config.capabilities, kind, instance.as_ref());
         let typescript = instance.typescript(&m.name).unwrap_or_default();
         // Anything it stored while starting up.
         self.commit_state(&m.name, instance.host().take_pending());
-        *m.instance() = instance;
+        m.swap(instance);
         let info = {
             let mut meta = m.meta.write().unwrap_or_else(|e| e.into_inner());
             meta.info.commands = commands;
@@ -1115,14 +1226,31 @@ impl<P: Platform> Backend<P> {
             meta.info.sha256 = new_hash;
             meta.info.clone()
         };
-        log::info!(
+        report!(
+            Info,
             "reloaded WASM module `{}` in {:?}",
             m.name,
-            started.elapsed().unwrap_or_default()
+            started.elapsed()
         );
         self.write_typescript(&m.name);
         self.emit_lifecycle(EVENT_MODULE_RELOADED, &info);
         Ok(Some(info))
+    }
+
+    /// The most common reason for slow development builds, said where it is
+    /// noticed.
+    fn hint_slow_compiler(&self, kind: EngineKind, elapsed: Duration) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if cfg!(debug_assertions)
+            && kind == EngineKind::Component
+            && elapsed > Duration::from_secs(4)
+            && !SAID.swap(true, Ordering::Relaxed)
+        {
+            report!(
+                Warn,
+                "compiling a WASM module took {elapsed:.1?}, probably because the WASM compiler itself was built without optimizations. To make (re)loads several times faster, add this to the Cargo.toml of your app (in a workspace, the root one):\n\n[profile.dev.package.\"*\"]\nopt-level = 2\n"
+            );
+        }
     }
 
     fn emit_lifecycle(&self, event: &str, payload: &impl Serialize) {
@@ -1133,7 +1261,7 @@ impl<P: Platform> Backend<P> {
 
     /// Log an error and emit it as [`EVENT_MODULE_ERROR`].
     pub fn report_error(&self, module: &str, error: &Error) {
-        log::error!("WASM module `{module}`: {error}");
+        report!(Error, "WASM module `{module}`: {error}");
         self.emit_lifecycle(
             EVENT_MODULE_ERROR,
             &ModuleError {
@@ -1153,14 +1281,15 @@ impl<P: Platform> Backend<P> {
         if let Some(m) = self.read_modules().get(name) {
             return Ok(m.clone());
         }
-        let disabled = self
-            .parked()
-            .get(name)
-            .is_some_and(|p| p.info.reason == InactiveReason::Disabled);
-        Err(if disabled {
-            Error::Disabled(name.to_string())
-        } else {
-            Error::ModuleNotFound(name.to_string())
+        Err(match self.parked().get(name) {
+            None => Error::ModuleNotFound(name.to_string()),
+            Some(p) if p.info.reason == InactiveReason::Disabled => {
+                Error::Disabled(name.to_string())
+            }
+            Some(p) => Error::NotLoaded {
+                module: name.to_string(),
+                message: p.info.message.clone(),
+            },
         })
     }
 
@@ -1175,8 +1304,53 @@ impl<P: Platform> Backend<P> {
     /// Configuration that is valid but almost certainly not what was meant.
     /// Not errors: e.g. the capabilities shared by all external plugins may
     /// subscribe to events some plugins don't handle.
-    fn lint(&self, name: &str, caps: &Capabilities, instance: &dyn ModuleInstance) -> Vec<String> {
+    fn lint(
+        &self,
+        name: &str,
+        caps: &Capabilities,
+        engine: EngineKind,
+        instance: &dyn ModuleInstance,
+    ) -> Vec<String> {
         let mut warnings = Vec::new();
+        let mut warn_if = |wrong: bool, warning: &str| {
+            if wrong {
+                warnings.push(warning.to_string());
+            }
+        };
+        // Capabilities only the other engine has.
+        let wit = engine == EngineKind::Component;
+        warn_if(
+            wit && !caps.allowed_hosts.is_empty(),
+            "`capabilities.allowedHosts` does nothing for WIT modules, only for Extism ones: `wasi.network` allows a WIT module to use the network (all of it), or give it a host command that makes the request",
+        );
+        warn_if(
+            !wit && caps.wasi.network,
+            "`capabilities.wasi.network` does nothing for Extism modules, only for WIT ones: list the hosts it may reach in `allowedHosts`",
+        );
+        warn_if(
+            !wit && caps.wasi.stdio,
+            "`capabilities.wasi.stdio` does nothing for Extism modules, only for WIT ones: call `tauri_log` instead (or set the environment variable EXTISM_ENABLE_WASI_OUTPUT while debugging)",
+        );
+        for (list, patterns) in [
+            ("hostCommands", &caps.host_commands),
+            ("events.emit", &caps.events.emit),
+            ("state", &caps.state),
+        ] {
+            warn_if(
+                !patterns.is_empty() && patterns.iter().all(|p| p.starts_with('!')),
+                &format!(
+                    "`capabilities.{list}` only has `!` entries, which take away from what others grant: nothing is allowed (add e.g. `\"*\"`)"
+                ),
+            );
+        }
+        for pattern in caps.events.emit.iter().filter(|p| is_reserved_event(p)) {
+            warn_if(
+                true,
+                &format!(
+                    "`capabilities.events.emit` allows `{pattern}`, but modules can never emit the events of the app's runtime"
+                ),
+            );
+        }
         if !caps.events.listen.is_empty() && !instance.handles_events() {
             warnings.push(format!(
                 "`capabilities.events.listen` subscribes to {} but the module has no event handler, so these events are dropped (WIT: include `tauri:backend/module-with-events`; Extism: export `on_event`)",
@@ -1209,7 +1383,7 @@ impl<P: Platform> Backend<P> {
             }
         }
         for w in &warnings {
-            log::warn!("WASM module `{name}`: {w}");
+            report!(Warn, "WASM module `{name}`: {w}");
         }
         warnings
     }
@@ -1248,12 +1422,11 @@ impl<P: Platform> Backend<P> {
             })?;
         }
         let kind = engine::detect(bytes, config.engine);
-        let host = Arc::new(ModuleHost {
-            module: name.to_string(),
-            capabilities: self.resolve_capabilities(&config.capabilities)?,
-            host: Arc::new(Bridge(Arc::downgrade(&self.0))),
-            pending: Mutex::default(),
-        });
+        let host = Arc::new(ModuleHost::new(
+            name.to_string(),
+            self.resolve_capabilities(&config.capabilities)?,
+            Arc::new(Bridge(Arc::downgrade(&self.0))),
+        ));
         Ok((engine::instantiate(kind, bytes, host)?, kind))
     }
 
@@ -1263,9 +1436,20 @@ impl<P: Platform> Backend<P> {
         mut config: ModuleConfig,
         external: bool,
     ) -> Result<ModuleInfo> {
-        config.capabilities.apply_limits(&self.0.limits);
+        self.apply_limits(&mut config.capabilities, external);
         let mut source = Source::default();
-        let result = self.try_load(name, &config, external, &mut source);
+        // `$MODULE` is resolved first, so that everything after it (the
+        // load gate, `ModuleInfo`) sees what the module really gets.
+        let result = match config.capabilities.for_module(name) {
+            Ok(capabilities) => {
+                config.capabilities = capabilities;
+                self.try_load(name, &config, external, &mut source)
+            }
+            Err(message) => Err(Error::Load {
+                module: name.to_string(),
+                message,
+            }),
+        };
         match &result {
             Ok(_) => {
                 self.parked().remove(name);
@@ -1311,6 +1495,15 @@ impl<P: Platform> Backend<P> {
         result
     }
 
+    /// Fill the limits a module doesn't set with the backend's, then, for
+    /// external plugins, with [`Limits::EXTERNAL`].
+    fn apply_limits(&self, capabilities: &mut Capabilities, external: bool) {
+        capabilities.apply_limits(&self.0.limits);
+        if external {
+            capabilities.apply_limits(&Limits::EXTERNAL);
+        }
+    }
+
     /// Retry loading a module that previously failed.
     #[cfg_attr(not(feature = "hot-reload"), allow(dead_code))]
     pub(crate) fn retry_pending(&self, name: &str) {
@@ -1340,7 +1533,10 @@ impl<P: Platform> Backend<P> {
             Ok(())
         });
         if let Err(e) = result {
-            log::warn!("failed to write TypeScript bindings for `{name}`: {e}");
+            report!(
+                Warn,
+                "failed to write TypeScript bindings for `{name}`: {e}"
+            );
         }
     }
 
@@ -1357,15 +1553,26 @@ impl<P: Platform> Backend<P> {
         };
         for event in &config.capabilities.events.listen {
             if !valid_event_name(event) {
-                return Err(load_err(format!(
-                    "invalid event name `{event}` in `events.listen`"
-                )));
+                return Err(load_err(if event.contains('*') {
+                    format!(
+                        "`events.listen` takes exact event names, not patterns like `{event}`: list each event"
+                    )
+                } else {
+                    format!(
+                        "invalid event name `{event}` in `events.listen`: only letters, digits, `-`, `/`, `:` and `_` are allowed"
+                    )
+                }));
             }
         }
         let path = match (&config.bytes, config.configured_path(self.0.dev)) {
             (Some(_), _) => None,
             (None, Some(path)) => Some(self.resolve_module_path(path, external)?),
-            (None, None) => return Err(load_err("no `path` configured".into())),
+            (None, None) => {
+                return Err(load_err(
+                    "it has no `path` to load it from (nor bytes, see `ModuleConfig::from_bytes`)"
+                        .into(),
+                ));
+            }
         };
         source.path = path.clone();
         if config.enabled == Some(false) {
@@ -1374,12 +1581,19 @@ impl<P: Platform> Backend<P> {
         let bytes: Arc<[u8]> = match (&config.bytes, &path) {
             (Some(bytes), _) => bytes.clone(),
             (None, Some(path)) => std::fs::read(path)
-                .map_err(|e| load_err(format!("can't read {}: {e}", path.display())))?
+                .map_err(|e| {
+                    let advice = (e.kind() == std::io::ErrorKind::NotFound && !external)
+                        .then(|| self.platform().missing_file_advice())
+                        .flatten()
+                        .map(|a| format!(". {a}"))
+                        .unwrap_or_default();
+                    load_err(format!("can't read {}: {e}{advice}", path.display()))
+                })?
                 .into(),
             (None, None) => unreachable!("a module without bytes has a path"),
         };
 
-        let started = SystemTime::now();
+        let started = Instant::now();
         let hash = sha256(&bytes);
         source.sha256 = Some(hash.clone());
         let (instance, kind) = self.instantiate(
@@ -1394,10 +1608,11 @@ impl<P: Platform> Backend<P> {
             config,
             &bytes,
         )?;
+        self.hint_slow_compiler(kind, started.elapsed());
         let watched = path.is_some() && config.watch.unwrap_or(self.0.hot_reload);
         // Anything it stored while starting up.
         self.commit_state(name, instance.host().take_pending());
-        let warnings = self.lint(name, &config.capabilities, instance.as_ref());
+        let warnings = self.lint(name, &config.capabilities, kind, instance.as_ref());
         let info = ModuleInfo {
             name: name.to_string(),
             engine: kind,
@@ -1423,7 +1638,7 @@ impl<P: Platform> Backend<P> {
                 info: info.clone(),
                 typescript: instance.typescript(name).unwrap_or_default(),
             }),
-            instance: Mutex::new(instance),
+            slot: RwLock::new(Slot::new(instance)),
             listeners: Mutex::new(Vec::new()),
             config: config.clone(),
             path,
@@ -1445,14 +1660,18 @@ impl<P: Platform> Backend<P> {
             {
                 self.0.platform.unlisten(id);
             }
+            previous
+                .slot()
+                .retire("the call was interrupted: its module was replaced");
         }
         #[cfg(feature = "hot-reload")]
         crate::watcher::sync(self);
 
-        log::info!(
+        report!(
+            Info,
             "loaded WASM module `{name}` ({kind:?}, {} commands) in {:?}",
             info.commands.len(),
-            started.elapsed().unwrap_or_default()
+            started.elapsed()
         );
         self.write_typescript(name);
         self.emit_lifecycle(EVENT_MODULE_LOADED, &info);
@@ -1465,7 +1684,11 @@ impl<P: Platform> Backend<P> {
     pub fn sync_external(&self) {
         let Some(ext) = &self.0.external else { return };
         if let Err(e) = std::fs::create_dir_all(&ext.dir) {
-            log::error!("can't create plugins directory {}: {e}", ext.dir.display());
+            report!(
+                Error,
+                "can't create plugins directory {}: {e}",
+                ext.dir.display()
+            );
             return;
         }
         let mut present = Vec::new();
@@ -1495,7 +1718,8 @@ impl<P: Platform> Backend<P> {
                             .map(|p| (p.info.external, p.info.reason == InactiveReason::Disabled)),
                     };
                     match known {
-                        Some((false, _)) => log::warn!(
+                        Some((false, _)) => report!(
+                            Warn,
                             "ignoring external plugin {}: an app module named `{name}` exists",
                             path.display()
                         ),
@@ -1514,7 +1738,11 @@ impl<P: Platform> Backend<P> {
                     }
                 }
             }
-            Err(e) => log::error!("can't read plugins directory {}: {e}", ext.dir.display()),
+            Err(e) => report!(
+                Error,
+                "can't read plugins directory {}: {e}",
+                ext.dir.display()
+            ),
         }
         let gone: Vec<String> = self
             .read_modules()
@@ -1537,9 +1765,12 @@ impl<P: Platform> Backend<P> {
         if parked.get(name).is_some_and(|p| p.info.message == message) {
             return;
         }
-        log::info!("{message}");
+        report!(Info, "{message}");
         let mut config = external.module(name, path);
-        config.capabilities.apply_limits(&self.0.limits);
+        self.apply_limits(&mut config.capabilities, true);
+        if let Ok(capabilities) = config.capabilities.for_module(name) {
+            config.capabilities = capabilities;
+        }
         let info = InactiveModule {
             name: name.to_string(),
             path: Some(path.to_path_buf()),
@@ -1576,7 +1807,10 @@ impl<P: Platform> Backend<P> {
                 // Never run WASM inline: the emitter may be the module itself.
                 inner.platform.spawn_blocking(Box::new(move || {
                     if let Err(err) = backend.send_event(&name, &event, &payload) {
-                        log::error!("WASM module `{name}` failed to handle event `{event}`: {err}");
+                        report!(
+                            Error,
+                            "WASM module `{name}` failed to handle event `{event}`: {err}"
+                        );
                     }
                 }));
             };
@@ -1585,6 +1819,9 @@ impl<P: Platform> Backend<P> {
     }
 
     fn resolve_module_path(&self, path: &Path, external: bool) -> Result<PathBuf> {
+        if path.to_string_lossy().starts_with('$') {
+            return resolve_dir(&self.0.platform, path, BaseDir::Resource);
+        }
         if path.is_absolute() {
             return Ok(path.to_path_buf());
         }

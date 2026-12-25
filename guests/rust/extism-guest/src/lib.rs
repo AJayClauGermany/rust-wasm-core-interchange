@@ -58,6 +58,12 @@ pub fn crash() -> FnResult<String> {
 }
 
 #[plugin_fn]
+#[allow(clippy::empty_loop)]
+pub fn spin() -> FnResult<String> {
+    loop {}
+}
+
+#[plugin_fn]
 pub fn emit_event(Json(args): Json<Value>) -> FnResult<Json<Value>> {
     let raw = unsafe { tauri_emit(args.to_string())? };
     Ok(Json(reply(raw)?))

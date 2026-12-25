@@ -13,18 +13,19 @@
 
 mod convert;
 mod imports;
+mod output;
 
 use std::{
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::Value;
 use wasmtime::{
-    Config, Engine, Store, StoreLimits, StoreLimitsBuilder,
+    Config, Engine, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline,
     component::{
         Component, ComponentExportIndex, HasSelf, InstancePre, Linker, ResourceTable, Type,
         types::{ComponentFunc, ComponentItem},
@@ -32,7 +33,10 @@ use wasmtime::{
 };
 use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
-use super::{CommandInfo, ModuleHost, ModuleInstance, ParamInfo, js_string};
+use super::{
+    CommandInfo, Interrupt, ModuleHost, ModuleInstance, ParamInfo, js_key, js_string, js_variable,
+};
+use crate::logging::report;
 use crate::naming;
 use crate::{Error, Result};
 
@@ -55,6 +59,8 @@ pub(crate) struct State {
     table: ResourceTable,
     limits: StoreLimits,
     host: Arc<ModuleHost>,
+    /// stdout and stderr, to log an unfinished line when a call ends.
+    outputs: [output::Output; 2],
 }
 
 impl WasiView for State {
@@ -129,9 +135,10 @@ impl wasmtime::CacheStore for MemoryCacheStore {
 struct Runtime {
     engine: Engine,
     linker: Linker<State>,
-    /// Advances the epoch while time-limited calls run; parked otherwise.
+    /// Advances the epoch while a call has a deadline or is being
+    /// interrupted; parked otherwise.
     ticker: OnceLock<std::thread::Thread>,
-    /// Number of time-limited calls in flight.
+    /// Number of calls that need the epoch to advance.
     timed_calls: AtomicUsize,
 }
 
@@ -213,6 +220,51 @@ impl Drop for TimedCall {
     }
 }
 
+/// What can end a running call: checked on every epoch tick, by the store
+/// of the instance it belongs to.
+struct CallControl {
+    runtime: &'static Runtime,
+    deadline: Mutex<Option<Instant>>,
+    interrupted: OnceLock<&'static str>,
+    /// Keeps the epoch advancing once interrupted, for calls without a
+    /// deadline.
+    ticking: Mutex<Option<TimedCall>>,
+}
+
+impl CallControl {
+    fn new(runtime: &'static Runtime) -> Self {
+        Self {
+            runtime,
+            deadline: Mutex::new(None),
+            interrupted: OnceLock::new(),
+            ticking: Mutex::new(None),
+        }
+    }
+
+    fn set_deadline(&self, deadline: Option<Instant>) {
+        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = deadline;
+    }
+
+    fn check(&self) -> UpdateDeadline {
+        let deadline = *self.deadline.lock().unwrap_or_else(|e| e.into_inner());
+        if self.interrupted.get().is_some() || deadline.is_some_and(|d| Instant::now() >= d) {
+            UpdateDeadline::Interrupt
+        } else {
+            UpdateDeadline::Continue(1)
+        }
+    }
+}
+
+impl Interrupt for CallControl {
+    fn interrupt(&self, reason: &'static str) {
+        let _ = self.interrupted.set(reason);
+        self.ticking
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(|| self.runtime.timed_call());
+    }
+}
+
 struct Command {
     info: CommandInfo,
     index: ComponentExportIndex,
@@ -221,6 +273,7 @@ struct Command {
 
 pub(crate) struct ComponentInstance {
     runtime: &'static Runtime,
+    control: Arc<CallControl>,
     pre: InstancePre<State>,
     host: Arc<ModuleHost>,
     store: Store<State>,
@@ -289,9 +342,11 @@ impl ComponentInstance {
         }
         .map_err(load_err)?;
         let (commands, on_event) = exports(&runtime.engine, &component);
-        let store = new_store(runtime, &host)?;
+        let control = Arc::new(CallControl::new(runtime));
+        let store = new_store(&control, &host)?;
         let mut this = Self {
             runtime,
+            control,
             pre,
             host,
             store,
@@ -304,7 +359,10 @@ impl ComponentInstance {
         };
         this.instantiate().map_err(|e| Error::Load {
             module: this.host.module.clone(),
-            message: e.to_string(),
+            message: match e {
+                Error::Runtime(message) => message,
+                e => e.to_string(),
+            },
         })?;
         Ok(this)
     }
@@ -313,17 +371,18 @@ impl ComponentInstance {
     /// since a trapped instance can't be entered again.
     fn instantiate(&mut self) -> Result<()> {
         if self.instance.is_some() {
-            self.store = new_store(self.runtime, &self.host)?;
+            self.store = new_store(&self.control, &self.host)?;
             self.instance = None;
         }
         self.set_deadline();
         let _timed = self.timed();
-        let instance = self
-            .pre
-            .instantiate(&mut self.store)
-            .map_err(|e| Error::Runtime(format!("{e:#}")))?;
-        self.instance = Some(instance);
-        Ok(())
+        match self.pre.instantiate(&mut self.store) {
+            Ok(instance) => {
+                self.instance = Some(instance);
+                Ok(())
+            }
+            Err(e) => Err(Error::Runtime(self.trap_message(e))),
+        }
     }
 
     fn timed(&self) -> Option<TimedCall> {
@@ -334,11 +393,42 @@ impl ComponentInstance {
     }
 
     fn set_deadline(&mut self) {
-        let ticks = match self.host.capabilities.timeout_ms {
-            Some(ms) => (ms / EPOCH_TICK.as_millis() as u64).max(1) + 1,
-            None => u64::MAX / 2,
-        };
-        self.store.set_epoch_deadline(ticks);
+        self.control.set_deadline(
+            self.host
+                .capabilities
+                .timeout_ms
+                // Too far away to compute is as good as none.
+                .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms))),
+        );
+        // The store asks `control` on every tick. Without a deadline or an
+        // interrupt there are none, unless other modules cause them.
+        self.store.set_epoch_deadline(1);
+    }
+
+    /// Say why a call (or the module's startup code) didn't return.
+    fn trap_message(&self, e: wasmtime::Error) -> String {
+        log::debug!(target: "wasm_backend", "[{}] {e:?}", self.host.module);
+        for output in &self.store.data().outputs {
+            output.flush_line();
+        }
+        if let Some(reason) = self.control.interrupted.get() {
+            return reason.to_string();
+        }
+        match e.downcast_ref::<wasmtime::Trap>() {
+            Some(wasmtime::Trap::Interrupt) => self.host.timeout_message(),
+            Some(trap) => self.host.trap_message(
+                &trap.to_string(),
+                "declare the command as `-> result<T, string>` to return errors to the app instead",
+            ),
+            // `proc_exit`/`exit`: how some runtimes end after an uncaught
+            // exception.
+            None if e.downcast_ref::<wasmtime_wasi::I32Exit>().is_some() => self
+                .host
+                .trap_message(&e.root_cause().to_string(), "a module must not exit"),
+            // A host function failed (e.g. a host command import): its message
+            // says what happened, the wasm backtrace in front of it doesn't.
+            None => e.root_cause().to_string(),
+        }
     }
 
     fn call_index(
@@ -347,6 +437,10 @@ impl ComponentInstance {
         params: &[wasmtime::component::Val],
         results: &mut [wasmtime::component::Val],
     ) -> Result<()> {
+        if let Some(reason) = self.control.interrupted.get() {
+            return Err(Error::Runtime(reason.to_string()));
+        }
+        self.host.take_last_words();
         if self.instance.is_none() {
             self.instantiate()?;
         }
@@ -359,33 +453,27 @@ impl ComponentInstance {
         let result = func.call(&mut self.store, params, results);
         drop(timed);
         if let Err(e) = result {
+            let message = self.trap_message(e);
             // The instance may be left in an inconsistent state; start over
             // on the next call.
             self.traps += 1;
             self.instance = None;
-            self.store = new_store(self.runtime, &self.host)?;
-            return Err(Error::Runtime(trap_message(e)));
+            self.store = new_store(&self.control, &self.host)?;
+            return Err(Error::Runtime(message));
+        }
+        for output in &self.store.data().outputs {
+            output.flush_line();
         }
         Ok(())
     }
 }
 
-fn trap_message(e: wasmtime::Error) -> String {
-    match e.downcast_ref::<wasmtime::Trap>() {
-        Some(wasmtime::Trap::Interrupt) => "call timed out".into(),
-        Some(_) => format!("{e:#}"),
-        // A host function failed (e.g. a host command import): its message
-        // says what happened, the wasm backtrace in front of it doesn't.
-        None => e.root_cause().to_string(),
-    }
-}
-
-fn new_store(runtime: &Runtime, host: &Arc<ModuleHost>) -> Result<Store<State>> {
+fn new_store(control: &Arc<CallControl>, host: &Arc<ModuleHost>) -> Result<Store<State>> {
     let caps = &host.capabilities;
     let mut wasi = WasiCtxBuilder::new();
-    if caps.wasi.stdio {
-        wasi.inherit_stdout().inherit_stderr();
-    }
+    let outputs = [output::Stream::Out, output::Stream::Err]
+        .map(|stream| output::Output::new(host.clone(), stream));
+    wasi.stdout(outputs[0].clone()).stderr(outputs[1].clone());
     for (k, v) in &caps.wasi.env {
         wasi.env(k, v);
     }
@@ -412,15 +500,18 @@ fn new_store(runtime: &Runtime, host: &Arc<ModuleHost>) -> Result<Store<State>> 
         limits = limits.memory_size(mb as usize * 1024 * 1024);
     }
     let mut store = Store::new(
-        &runtime.engine,
+        &control.runtime.engine,
         State {
             wasi: wasi.build(),
             table: ResourceTable::new(),
             limits: limits.build(),
             host: host.clone(),
+            outputs,
         },
     );
     store.limiter(|s| &mut s.limits);
+    let control = control.clone();
+    store.epoch_deadline_callback(move |_| Ok(control.check()));
     Ok(store)
 }
 
@@ -481,10 +572,15 @@ fn command(name: String, index: ComponentExportIndex, ty: ComponentFunc) -> Comm
 }
 
 impl ModuleInstance for ComponentInstance {
+    fn interrupter(&self) -> Arc<dyn Interrupt> {
+        self.control.clone()
+    }
+
     fn call(&mut self, command: &str, args: Value) -> Result<Value> {
         let not_found = || Error::CommandNotFound {
             module: self.host.module.clone(),
             command: command.to_string(),
+            commands: self.commands.iter().map(|c| c.info.name.clone()).collect(),
         };
         let wanted = naming::to_kebab(command);
         let cmd = self
@@ -516,15 +612,33 @@ impl ModuleInstance for ComponentInstance {
         for (name, ty) in cmd.ty.params() {
             let value = convert::lookup(obj, name).unwrap_or(&Value::Null);
             if value.is_null() && !matches!(ty, Type::Option(_)) {
+                let given: Vec<String> = obj.keys().map(|k| format!("`{k}`")).collect();
                 return Err(invalid(format!(
-                    "missing required key `{}`",
-                    naming::to_camel(name)
+                    "missing required key `{}`{}",
+                    naming::to_camel(name),
+                    if given.is_empty() || convert::lookup(obj, name).is_some() {
+                        String::new()
+                    } else {
+                        format!(" (got {})", given.join(", "))
+                    }
                 )));
             }
             params.push(
                 convert::json_to_val(value, &ty)
                     .map_err(|e| invalid(format!("`{}`: {e}", naming::to_camel(name))))?,
             );
+        }
+        // Ignored like Tauri ignores them, but a misspelled optional
+        // argument would otherwise just look like one that wasn't given.
+        for key in obj.keys() {
+            let same = |(name, _): (&str, Type)| naming::to_kebab(name) == naming::to_kebab(key);
+            if !cmd.ty.params().any(same) {
+                report!(
+                    Warn,
+                    "WASM module `{}`: `{command}` has no parameter `{key}`, so that argument was ignored",
+                    self.host.module
+                );
+            }
         }
         let result_ty = cmd.ty.results().next();
         let mut results = vec![wasmtime::component::Val::Bool(false); cmd.ty.results().len()];
@@ -600,12 +714,15 @@ impl ModuleInstance for ComponentInstance {
             };
             let sig = params
                 .iter()
-                .map(|(n, t)| format!("{n}: {t}"))
+                .map(|(n, t)| format!("{}: {t}", js_variable(n)))
                 .collect::<Vec<_>>()
                 .join(", ");
             let args = params
                 .iter()
-                .map(|(n, _)| n.as_str())
+                .map(|(n, _)| match js_variable(n) {
+                    variable if variable == *n => variable,
+                    variable => format!("{}: {variable}", js_key(n)),
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             if let Some(r) = &cmd.info.result {
@@ -613,7 +730,7 @@ impl ModuleInstance for ComponentInstance {
             }
             out.push_str(&format!(
                 "  {fname}: ({sig}): Promise<{ret}> =>\n    invokeModule<{ret}>({module}, {name}, {{ {args} }}),\n",
-                fname = naming::to_camel(&cmd.info.name),
+                fname = js_key(&naming::to_camel(&cmd.info.name)),
                 module = js_string(module),
                 name = js_string(&cmd.info.name),
             ));

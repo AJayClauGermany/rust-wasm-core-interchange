@@ -3,8 +3,9 @@
 //! Everything framework specific (event delivery, standard directories,
 //! threads) goes through [`Platform`]. The Tauri plugin implements it on top
 //! of an `AppHandle`; other frameworks (GPUI, a CLI, a server, tests)
-//! implement it on top of their own event system, or use [`EventBus`] if
-//! they don't have one.
+//! implement it on top of their own event system. An app without one starts
+//! with [`LocalPlatform`], which is ready to use, and moves to an
+//! implementation of its own when it outgrows it.
 
 use std::{
     collections::BTreeMap,
@@ -14,7 +15,7 @@ use std::{
 
 use serde_json::Value;
 
-use crate::Result;
+use crate::{Error, Result};
 
 /// Callback receiving the JSON payload of an app event.
 pub type EventHandler = Box<dyn Fn(Value) + Send + Sync + 'static>;
@@ -99,21 +100,33 @@ pub trait Platform: Send + Sync + 'static {
     fn spawn_blocking(&self, task: Box<dyn FnOnce() + Send + 'static>) {
         std::thread::spawn(task);
     }
+
+    /// What to do about an app module whose file doesn't exist, added to the
+    /// error: how modules are built, or bundled, on this platform.
+    fn missing_file_advice(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Resolve a configuration path that may start with a `$APPDATA`-style
-/// variable. Other relative paths are resolved against `default`.
+/// variable (see [`BaseDir`]). Other relative paths are resolved against
+/// `default`. An unknown variable is an error rather than a directory with a
+/// `$` in its name.
 pub fn resolve_dir<P: Platform + ?Sized>(
     platform: &P,
     path: &Path,
     default: BaseDir,
 ) -> Result<PathBuf> {
     let s = path.to_string_lossy();
-    for base in BaseDir::ALL {
-        if let Some(rest) = s.strip_prefix(base.variable()) {
-            let rest = rest.trim_start_matches(['/', '\\']);
-            return platform.resolve(Path::new(rest), base);
-        }
+    if s.starts_with('$') {
+        let (variable, rest) = s.split_at(s.find(['/', '\\']).unwrap_or(s.len()));
+        let Some(base) = BaseDir::ALL.into_iter().find(|b| b.variable() == variable) else {
+            return Err(Error::platform(format!(
+                "unknown directory `{variable}` in `{s}` (known: {})",
+                BaseDir::ALL.map(BaseDir::variable).join(", ")
+            )));
+        };
+        return platform.resolve(Path::new(rest.trim_start_matches(['/', '\\'])), base);
     }
     if path.is_absolute() {
         Ok(path.to_path_buf())
@@ -180,6 +193,88 @@ impl EventBus {
     }
 }
 
+/// A ready-made [`Platform`] for apps without a framework to plug into: a
+/// CLI, a server, a test, or a first try.
+///
+/// ```no_run
+/// use wasm_backend_core::{Backend, LocalPlatform};
+///
+/// let platform = LocalPlatform::new("./data")
+///     .on("greeter://greeted", |payload| println!("greeted: {payload}"));
+/// let backend = Backend::builder(platform).build()?;
+/// # Ok::<(), wasm_backend_core::Error>(())
+/// ```
+///
+/// Events go to listeners in this process: those set with
+/// [`LocalPlatform::on`], and modules listening through
+/// `capabilities.events.listen`. Emit your own with
+/// `backend.platform().events().emit(..)`.
+#[derive(Clone)]
+pub struct LocalPlatform {
+    events: EventBus,
+    data_dir: PathBuf,
+    resource_dir: PathBuf,
+}
+
+impl LocalPlatform {
+    /// `data_dir` is `$APPDATA`, and the cache, config and local data
+    /// directories too.
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            events: EventBus::new(),
+            data_dir: data_dir.into(),
+            resource_dir: PathBuf::new(),
+        }
+    }
+
+    /// `$RESOURCE`: what relative module paths are relative to in release
+    /// builds. Defaults to the current directory.
+    pub fn resource_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.resource_dir = dir.into();
+        self
+    }
+
+    /// Call `handler` with the payload of every `event` (an exact name).
+    pub fn on(self, event: &str, handler: impl Fn(Value) + Send + Sync + 'static) -> Self {
+        self.events.listen(event, Box::new(handler));
+        self
+    }
+
+    /// The bus events travel on.
+    pub fn events(&self) -> &EventBus {
+        &self.events
+    }
+}
+
+impl Platform for LocalPlatform {
+    type ListenerId = u64;
+
+    fn emit(&self, event: &str, payload: Value) -> std::result::Result<(), String> {
+        self.events.emit(event, &payload);
+        Ok(())
+    }
+
+    fn listen(&self, event: &str, handler: EventHandler) -> u64 {
+        self.events.listen(event, handler)
+    }
+
+    fn unlisten(&self, id: u64) {
+        self.events.unlisten(id)
+    }
+
+    fn base_dir(&self, base: BaseDir) -> Result<PathBuf> {
+        let dir = match base {
+            BaseDir::Resource => &self.resource_dir,
+            BaseDir::Temp => return Ok(std::env::temp_dir()),
+            BaseDir::AppData | BaseDir::AppLocalData | BaseDir::AppCache | BaseDir::AppConfig => {
+                &self.data_dir
+            }
+        };
+        // Joining an absolute path replaces the current directory.
+        Ok(std::env::current_dir()?.join(dir))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,5 +321,14 @@ mod tests {
         assert_eq!(r("rel"), PathBuf::from("/base/APPDATA/rel"));
         #[cfg(unix)]
         assert_eq!(r("/abs"), PathBuf::from("/abs"));
+        for unknown in ["$HOME/x", "$APPDATAx/y"] {
+            let e = resolve_dir(&Dirs, Path::new(unknown), BaseDir::AppData)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains("unknown directory") && e.contains("$APPDATA"),
+                "{e}"
+            );
+        }
     }
 }
