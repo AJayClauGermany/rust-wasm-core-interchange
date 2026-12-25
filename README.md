@@ -153,10 +153,10 @@ third-party plugins:
 - **Restart limits.** A call that traps (a panic, a timeout, running out of
   memory) resets the module's memory and emits
   `wasm-backend://module-trapped`. The error has the panic message or the
-  exception the module died of, if it printed or logged one. With `Capabilities::max_restarts(n)`, the
-  trap after the n-th restart stops the module: calls fail with
-  `Error::Stopped` until it is reloaded. `ModuleInfo::traps` and `stopped`
-  say where it stands.
+  exception the module died of, if it printed or logged one. With
+  `Capabilities::max_restarts(n)`, the trap after the n-th restart stops the
+  module: calls fail with `Error::Stopped` until it is reloaded.
+  `ModuleInfo::traps` and `stopped` say where it stands.
 - **Ending stuck calls.** Reloading, disabling or unloading a module gives
   the call running in it 2 seconds to end, then interrupts it. So an endless
   loop never needs a restart of the app, even without a timeout.
@@ -268,8 +268,7 @@ optimizations. In the `Cargo.toml` of the app (in a workspace, the root one):
 opt-level = 2
 ```
 
-This optimizes every dependency, so the first build takes longer. The Tauri
-plugin's example app lists just the compiler crates instead. The runtime
+This optimizes every dependency, so the first build takes longer. The runtime
 prints this hint when it notices a slow load.
 
 ## Updating wasmtime

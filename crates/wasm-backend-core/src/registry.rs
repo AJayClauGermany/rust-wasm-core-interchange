@@ -1581,7 +1581,14 @@ impl<P: Platform> Backend<P> {
         let bytes: Arc<[u8]> = match (&config.bytes, &path) {
             (Some(bytes), _) => bytes.clone(),
             (None, Some(path)) => std::fs::read(path)
-                .map_err(|e| load_err(format!("can't read {}: {e}", path.display())))?
+                .map_err(|e| {
+                    let advice = (e.kind() == std::io::ErrorKind::NotFound && !external)
+                        .then(|| self.platform().missing_file_advice())
+                        .flatten()
+                        .map(|a| format!(". {a}"))
+                        .unwrap_or_default();
+                    load_err(format!("can't read {}: {e}{advice}", path.display()))
+                })?
                 .into(),
             (None, None) => unreachable!("a module without bytes has a path"),
         };

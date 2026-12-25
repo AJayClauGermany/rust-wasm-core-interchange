@@ -100,6 +100,12 @@ pub trait Platform: Send + Sync + 'static {
     fn spawn_blocking(&self, task: Box<dyn FnOnce() + Send + 'static>) {
         std::thread::spawn(task);
     }
+
+    /// What to do about an app module whose file doesn't exist, added to the
+    /// error: how modules are built, or bundled, on this platform.
+    fn missing_file_advice(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Resolve a configuration path that may start with a `$APPDATA`-style
