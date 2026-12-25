@@ -305,6 +305,8 @@ fn external_plugins_are_confined_by_default() {
         "{}",
         inactive[0].message
     );
+    // Windows doesn't delete directories that modules have open.
+    drop(b);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
